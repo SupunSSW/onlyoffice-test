@@ -220,10 +220,34 @@ app.get("/onlyoffice/host", (c) => {
   <script src="http://localhost:7072/web-apps/apps/api/documents/api.js"></script>
   <script>
     const id = new URLSearchParams(location.search).get("id");
+    let bearerToken = null;
+
     if (!id) {
       document.body.innerHTML = "<pre>Missing ?id</pre>";
     } else {
-      fetch("/onlyoffice/config/" + encodeURIComponent(id))
+      // Ask parent for the user JWT
+      window.parent.postMessage(
+        { type: 'REQUEST_BEARER_TOKEN' },
+        window.location.origin
+      );
+
+      // Receive token from parent
+      window.addEventListener('message', (event) => {
+        if (event.origin !== window.location.origin) return;
+
+        if (event.data?.type === 'BEARER_TOKEN') {
+          bearerToken = event.data.token;
+          initOnlyOffice();
+        }
+      });
+    }
+    // Fetch config with user JWT, then init editor
+    function initOnlyOffice() {
+      fetch("/onlyoffice/config/" + encodeURIComponent(id), {
+        headers: {
+          Authorization: "Bearer " + bearerToken,
+        },
+      })
         .then(r => r.json())
         .then(cfg => {
           if (cfg.error) throw new Error(cfg.error);
@@ -278,6 +302,24 @@ app.post("/onlyoffice/callback/:id", async (c) => {
   }
 
   return c.json({ error: 0 });
+});
+
+// Login endpoint for user authentication
+app.post("/api/login", async (c) => {
+  const { username, password } = await c.req.json();
+
+  // Hardcoded user credentials for demonstration
+  const validUser = "user";
+  const validPass = "password";
+
+  if (username !== validUser || password !== validPass) {
+    return c.json({ error: "Invalid credentials" }, 401);
+  }
+
+  const token = jwt.sign({ userId: 1, name: "Tester" }, JWT_SECRET, {
+    expiresIn: "1h",
+  });
+  return c.json({ token });
 });
 
 serve(

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from "vue";
+import { computed, ref, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 const route = useRoute();
@@ -26,8 +26,26 @@ async function rename() {
   fileName.value = newName;
   window.location.reload();
 }
+// postMessage handler - sends token to iframe
+function onMessage(event: MessageEvent) {
+  if (event.origin !== window.location.origin) return;
+
+  const authToken = localStorage.getItem("authToken") || "sample-token";
+
+  if (event.data?.type === "REQUEST_BEARER_TOKEN") {
+    event.source?.postMessage(
+      { type: "BEARER_TOKEN", token: authToken },
+      {targetOrigin: event.origin },
+    );
+  }
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener("message", onMessage);
+});
 
 onMounted(async () => {
+  window.addEventListener("message", onMessage);
   const res = await fetch(`/api/files/${encodeURIComponent(id.value)}`);
   if (res.ok) {
     const meta = await res.json();

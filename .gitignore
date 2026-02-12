@@ -1,1 +1,5 @@
 node_modules/
+files/store/**/*.docx
+files/store/**/*.xlsx
+files/store/**/*.pptx
+files/store/**/*.pdf
