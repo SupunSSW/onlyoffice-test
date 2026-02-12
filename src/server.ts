@@ -1,0 +1,291 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import jwt from "jsonwebtoken";
+import fs from "node:fs";
+import path from "node:path";
+import { serve } from "@hono/node-server";
+
+const app = new Hono();
+
+const PORT = 3000;
+const JWT_SECRET = "dev-secret";
+
+const BASE = path.join(process.cwd(), "files");
+const STORE_DIR = path.join(BASE, "store");
+const TEMPLATES_DIR = path.join(BASE, "templates");
+fs.mkdirSync(STORE_DIR, { recursive: true });
+
+const FILE_TYPES = {
+  DOCX: { extension: "docx", documentType: "word" },
+  XLSX: { extension: "xlsx", documentType: "cell" },
+  PPTX: { extension: "pptx", documentType: "slide" },
+  PDF: { extension: "pdf", documentType: "pdf" },
+} as const;
+
+type FileTypeKey = keyof typeof FILE_TYPES;
+
+type FileExtension = (typeof FILE_TYPES)[FileTypeKey]["extension"];
+
+type DocumentType = (typeof FILE_TYPES)[FileTypeKey]["documentType"];
+
+const documentTypeToExtension = Object.fromEntries(
+  Object.values(FILE_TYPES).map((f) => [f.documentType, f.extension]),
+) as Record<DocumentType, FileExtension>;
+
+const extensionToDocumentType = Object.fromEntries(
+  Object.values(FILE_TYPES).map((f) => [f.extension, f.documentType]),
+) as Record<FileExtension, DocumentType>;
+
+type FileMeta = {
+  id: string;
+  name: string;
+  ext: FileExtension;
+  createdAt: string;
+  updatedAt: string;
+};
+
+const META_PATH = path.join(STORE_DIR, "meta.json");
+const loadMeta = (): FileMeta[] => {
+  if (!fs.existsSync(META_PATH)) return [];
+  return JSON.parse(fs.readFileSync(META_PATH, "utf8"));
+};
+const saveMeta = (meta: FileMeta[]) =>
+  fs.writeFileSync(META_PATH, JSON.stringify(meta, null, 2));
+
+const findFilePath = (
+  id: string,
+): { meta: FileMeta; filePath: string } | null => {
+  const meta = loadMeta().find((m) => m.id === id);
+  if (!meta) return null;
+  const filePath = path.join(STORE_DIR, `${meta.id}.${meta.ext}`);
+  if (!fs.existsSync(filePath)) return null;
+  return { meta, filePath };
+};
+
+app.get("/api/files", (c) => {
+  return c.json(loadMeta());
+});
+
+app.get("/api/files/:id", async (c) => {
+  console.log("/api/files/:id");
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+  if (!found) return c.text("Not found", 404);
+
+  const { meta } = found;
+  return c.json(meta);
+});
+
+app.post("/api/files/:id/rename", async (c) => {
+  console.log("/api/files/:id/rename");
+  const id = c.req.param("id");
+  const { name } = await c.req.json();
+
+  if (!name || typeof name !== "string") {
+    return c.json({ error: "Invalid name" }, 400);
+  }
+
+  const meta = loadMeta();
+  const idx = meta.findIndex((f) => f.id === id);
+  if (idx < 0) return c.notFound();
+
+  meta[idx].name = name;
+  meta[idx].updatedAt = new Date().toISOString();
+  saveMeta(meta);
+
+  return c.json({ ok: true });
+});
+
+app.post("/api/files", async (c) => {
+  console.log("/api/files");
+  const body = await c.req.json().catch(() => null);
+
+  const id = crypto.randomUUID();
+  const docType: DocumentType = body.type;
+  const ext: FileExtension = documentTypeToExtension[docType];
+  console.log(ext);
+
+  const template = path.join(TEMPLATES_DIR, `blank.${ext}`);
+
+  if (!fs.existsSync(template)) {
+    return c.json(
+      { error: `Missing template: files/templates/blank.${ext}` },
+      500,
+    );
+  }
+
+  const name = `Untitled.${ext}`;
+  const out = path.join(STORE_DIR, `${id}.${ext}`);
+  fs.copyFileSync(template, out);
+
+  const now = new Date().toISOString();
+  const meta = loadMeta();
+  meta.unshift({ id, name, ext, createdAt: now, updatedAt: now });
+  saveMeta(meta);
+
+  return c.json({ id });
+});
+
+app.get("/files/:id", (c) => {
+  console.log("/files/:id");
+
+  // Verify JWT sent by onlyoffice.
+  const authHeader = c.req.header("Authorization");
+  const token = authHeader?.replace("Bearer ", "");
+  if (!token) return c.text("Unauthorized", 401);
+
+  try {
+    jwt.verify(token, JWT_SECRET);
+  } catch {
+    return c.text("Forbidden", 403);
+  }
+
+  console.log("JWT token verified. Action authorized.");
+
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+
+  console.log(id);
+  console.log(found);
+
+  if (!found) return c.text("Not found", 404);
+
+  const { meta, filePath } = found;
+  const buf = fs.readFileSync(filePath);
+
+  const contentType =
+    meta.ext === "docx"
+      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+  return new Response(buf, {
+    headers: {
+      "Content-Type": contentType,
+      "Content-Disposition": `inline; filename="${meta.name}"`,
+    },
+  });
+});
+
+app.get("/onlyoffice/config/:id", (c) => {
+  console.log("/onlyoffice/config/:id");
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+  if (!found) return c.json({ error: "Not found" }, 404);
+
+  const { meta } = found;
+
+  const documentType: DocumentType = extensionToDocumentType[meta.ext];
+  const safeTs = Date.now();
+  const config: any = {
+    documentType,
+    document: {
+      fileType: meta.ext,
+      title: meta.name,
+      url: `http://host.docker.internal:${PORT}/files/${encodeURIComponent(meta.id)}`,
+      key: `${meta.id}-${safeTs}`,
+    },
+    editorConfig: {
+      mode: "edit",
+      lang: "de",
+      user: { id: "1", name: "Tester" },
+      callbackUrl: `http://host.docker.internal:${PORT}/onlyoffice/callback/${meta.id}`,
+      customization: {
+        forcesave: true,
+      },
+    },
+    permissions: { edit: true },
+  };
+
+  const token = jwt.sign(config, JWT_SECRET);
+  config.token = token;
+
+  return c.json(config);
+});
+
+app.get("/onlyoffice/host", (c) => {
+  // expects ?id=<fileId>
+  return c.html(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html, body { margin:0; height:100%; overflow:hidden; }
+    #editor { width:100%; height:100%; }
+  </style>
+</head>
+<body>
+  <div id="editor"></div>
+
+  <script src="http://localhost:7072/web-apps/apps/api/documents/api.js"></script>
+  <script>
+    const id = new URLSearchParams(location.search).get("id");
+    if (!id) {
+      document.body.innerHTML = "<pre>Missing ?id</pre>";
+    } else {
+      fetch("/onlyoffice/config/" + encodeURIComponent(id))
+        .then(r => r.json())
+        .then(cfg => {
+          if (cfg.error) throw new Error(cfg.error);
+          new DocsAPI.DocEditor("editor", cfg);
+        })
+        .catch(err => {
+          document.body.innerHTML = "<pre>" + err.message + "</pre>";
+        });
+    }
+  </script>
+</body>
+</html>`);
+});
+
+app.post("/onlyoffice/callback/:id", async (c) => {
+  // Verify JWT sent by onlyoffice.
+  const authHeader = c.req.header("Authorization");
+  const token = authHeader?.replace("Bearer ", "");
+  if (!token) return c.text("Unauthorized", 401);
+
+  try {
+    jwt.verify(token, JWT_SECRET);
+  } catch {
+    return c.text("Forbidden", 403);
+  }
+
+  console.log("JWT token verified. Action authorized.");
+
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+  if (!found) return c.json({ error: 0 });
+
+  const body = await c.req.json().catch(() => null);
+  const status = body?.status;
+  const url = body?.url;
+
+  // Save-ready statuses (common): 2 (mustsave), 6 (forcesave)
+  if ((status === 2 || status === 6) && typeof url === "string") {
+    const resp = await fetch(url);
+    if (resp.ok) {
+      const arr = new Uint8Array(await resp.arrayBuffer());
+      fs.writeFileSync(found.filePath, arr);
+
+      // bump updatedAt so document.key changes next time
+      const meta = loadMeta();
+      const idx = meta.findIndex((m) => m.id === id);
+      if (idx >= 0) {
+        meta[idx].updatedAt = new Date().toISOString();
+        saveMeta(meta);
+      }
+    }
+  }
+
+  return c.json({ error: 0 });
+});
+
+serve(
+  {
+    fetch: app.fetch,
+    port: PORT,
+  },
+  (info) => {
+    console.log(`Hono server running on http://localhost:${info.port}`);
+  },
+);
