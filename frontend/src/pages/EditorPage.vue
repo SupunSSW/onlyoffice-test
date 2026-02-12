@@ -7,6 +7,10 @@ const router = useRouter();
 const id = computed(() => route.params.id as string);
 const fileName = ref<string>("");
 
+function getToken() {
+  return localStorage.getItem("authToken") || "";
+}
+
 function close() {
   router.push("/");
 }
@@ -17,7 +21,10 @@ async function rename() {
 
   const res = await fetch(`/api/files/${encodeURIComponent(id.value)}/rename`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${getToken()}`,
+    },
     body: JSON.stringify({ name: newName }),
   });
 
@@ -26,16 +33,15 @@ async function rename() {
   fileName.value = newName;
   window.location.reload();
 }
+
 // postMessage handler - sends token to iframe
 function onMessage(event: MessageEvent) {
   if (event.origin !== window.location.origin) return;
 
-  const authToken = localStorage.getItem("authToken") || "sample-token";
-
   if (event.data?.type === "REQUEST_BEARER_TOKEN") {
     event.source?.postMessage(
-      { type: "BEARER_TOKEN", token: authToken },
-      {targetOrigin: event.origin },
+      { type: "BEARER_TOKEN", token: getToken() },
+      { targetOrigin: event.origin },
     );
   }
 }
@@ -46,7 +52,9 @@ onBeforeUnmount(() => {
 
 onMounted(async () => {
   window.addEventListener("message", onMessage);
-  const res = await fetch(`/api/files/${encodeURIComponent(id.value)}`);
+  const res = await fetch(`/api/files/${encodeURIComponent(id.value)}`, {
+    headers: { Authorization: `Bearer ${getToken()}` },
+  });
   if (res.ok) {
     const meta = await res.json();
     fileName.value = `${meta.name}`;
@@ -54,7 +62,6 @@ onMounted(async () => {
     fileName.value = id.value;
   }
 });
-
 </script>
 
 <template>

@@ -15,11 +15,15 @@ const files = ref<FileMeta[]>([]);
 const loading = ref(true);
 const error = ref<string | null>(null);
 
+function authHeaders(extra: Record<string, string> = {}) {
+  return { Authorization: `Bearer ${localStorage.getItem("authToken")}`, ...extra };
+}
+
 async function loadFiles() {
   loading.value = true;
   error.value = null;
   try {
-    const res = await fetch("/api/files");
+    const res = await fetch("/api/files", { headers: authHeaders() });
     files.value = await res.json();
   } catch (e: any) {
     error.value = e?.message ?? "Failed to load files";
@@ -31,7 +35,7 @@ async function loadFiles() {
 async function create(type: "word" | "cell" | "slide" | "pdf") {
   const res = await fetch("/api/files", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ type }),
   });
   const data = await res.json();
@@ -40,6 +44,11 @@ async function create(type: "word" | "cell" | "slide" | "pdf") {
 
 function openFile(id: string) {
   router.push(`/editor/${id}`);
+}
+
+function logout() {
+  localStorage.removeItem("authToken");
+  router.push("/login");
 }
 
 onMounted(loadFiles);
@@ -53,6 +62,7 @@ onMounted(loadFiles);
       <button @click="create('pdf')">New PDF</button>
       <button @click="create('slide')">New Presentation</button>
       <button @click="loadFiles">Refresh</button>
+      <button @click="logout" style="margin-left:auto;">Logout</button>
     </div>
 
     <div v-if="loading">Loading…</div>

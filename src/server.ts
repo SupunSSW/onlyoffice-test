@@ -5,10 +5,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 
-const app = new Hono();
+const app = new Hono<{ Variables: { user: any } }>();
 
 const PORT = 3000;
 const JWT_SECRET = "dev-secret";
+const USER_JWT_SECRET = "user-dev-secret";
+
+const SAVE_STATUSES = [2, 6]; // 2 - must save, 6 - force save
 
 const BASE = path.join(process.cwd(), "files");
 const STORE_DIR = path.join(BASE, "store");
@@ -62,11 +65,46 @@ const findFilePath = (
   return { meta, filePath };
 };
 
-app.get("/api/files", (c) => {
+// User auth middleware (verify user JWT)
+const userAuth = async (c: any, next: any) => {
+  const authHeader = c.req.header("Authorization");
+  const token = authHeader?.replace("Bearer ", "");
+  if (!token) return c.json({ error: "Unauthorized" }, 401);
+
+  try {
+    const payload = jwt.verify(token, USER_JWT_SECRET);
+    c.set("user", payload);
+  } catch {
+    return c.json({ error: "Forbidden" }, 403);
+  }
+
+  await next();
+};
+
+// Login endpoint for user authentication
+app.post("/api/login", async (c) => {
+  const { username, password } = await c.req.json();
+
+  // Hardcoded user credentials for demonstration
+  const validUser = "user";
+  const validPass = "password";
+
+  if (username !== validUser || password !== validPass) {
+    return c.json({ error: "Invalid credentials" }, 401);
+  }
+
+  const token = jwt.sign({ userId: 1, name: "Tester" }, USER_JWT_SECRET, {
+    expiresIn: "1h",
+  });
+  return c.json({ token });
+});
+
+// API routes ---
+app.get("/api/files", userAuth, (c) => {
   return c.json(loadMeta());
 });
 
-app.get("/api/files/:id", async (c) => {
+app.get("/api/files/:id", userAuth, async (c) => {
   console.log("/api/files/:id");
   const id = c.req.param("id");
   const found = findFilePath(id);
@@ -76,7 +114,7 @@ app.get("/api/files/:id", async (c) => {
   return c.json(meta);
 });
 
-app.post("/api/files/:id/rename", async (c) => {
+app.post("/api/files/:id/rename", userAuth, async (c) => {
   console.log("/api/files/:id/rename");
   const id = c.req.param("id");
   const { name } = await c.req.json();
@@ -96,7 +134,7 @@ app.post("/api/files/:id/rename", async (c) => {
   return c.json({ ok: true });
 });
 
-app.post("/api/files", async (c) => {
+app.post("/api/files", userAuth, async (c) => {
   console.log("/api/files");
   const body = await c.req.json().catch(() => null);
 
@@ -126,53 +164,15 @@ app.post("/api/files", async (c) => {
   return c.json({ id });
 });
 
-app.get("/files/:id", (c) => {
-  console.log("/files/:id");
-
-  // Verify JWT sent by onlyoffice.
-  const authHeader = c.req.header("Authorization");
-  const token = authHeader?.replace("Bearer ", "");
-  if (!token) return c.text("Unauthorized", 401);
-
-  try {
-    jwt.verify(token, JWT_SECRET);
-  } catch {
-    return c.text("Forbidden", 403);
-  }
-
-  console.log("JWT token verified. Action authorized.");
-
-  const id = c.req.param("id");
-  const found = findFilePath(id);
-
-  console.log(id);
-  console.log(found);
-
-  if (!found) return c.text("Not found", 404);
-
-  const { meta, filePath } = found;
-  const buf = fs.readFileSync(filePath);
-
-  const contentType =
-    meta.ext === "docx"
-      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-      : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-
-  return new Response(buf, {
-    headers: {
-      "Content-Type": contentType,
-      "Content-Disposition": `inline; filename="${meta.name}"`,
-    },
-  });
-});
-
-app.get("/onlyoffice/config/:id", (c) => {
+// OnlyOffice config (called by iframe with user JWT)
+app.get("/onlyoffice/config/:id", userAuth, (c) => {
   console.log("/onlyoffice/config/:id");
   const id = c.req.param("id");
   const found = findFilePath(id);
   if (!found) return c.json({ error: "Not found" }, 404);
 
   const { meta } = found;
+  const user = c.get("user") as any;
 
   const documentType: DocumentType = extensionToDocumentType[meta.ext];
   const safeTs = Date.now();
@@ -187,7 +187,7 @@ app.get("/onlyoffice/config/:id", (c) => {
     editorConfig: {
       mode: "edit",
       lang: "de",
-      user: { id: "1", name: "Tester" },
+      user: { id: user.userId, name: user.name },
       callbackUrl: `http://host.docker.internal:${PORT}/onlyoffice/callback/${meta.id}`,
       customization: {
         forcesave: true,
@@ -202,6 +202,7 @@ app.get("/onlyoffice/config/:id", (c) => {
   return c.json(config);
 });
 
+// This endpoint is public
 app.get("/onlyoffice/host", (c) => {
   // expects ?id=<fileId>
   return c.html(`<!doctype html>
@@ -262,6 +263,47 @@ app.get("/onlyoffice/host", (c) => {
 </html>`);
 });
 
+// Below endpoints are called by onlyoffice editor iframe, protected by JWT (Server to Server)
+app.get("/files/:id", (c) => {
+  console.log("/files/:id");
+
+  // Verify JWT sent by onlyoffice.
+  const authHeader = c.req.header("Authorization");
+  const token = authHeader?.replace("Bearer ", "");
+  if (!token) return c.text("Unauthorized", 401);
+
+  try {
+    jwt.verify(token, JWT_SECRET);
+  } catch {
+    return c.text("Forbidden", 403);
+  }
+
+  console.log("JWT token verified. Action authorized.");
+
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+
+  console.log(id);
+  console.log(found);
+
+  if (!found) return c.text("Not found", 404);
+
+  const { meta, filePath } = found;
+  const buf = fs.readFileSync(filePath);
+
+  const contentType =
+    meta.ext === "docx"
+      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+  return new Response(buf, {
+    headers: {
+      "Content-Type": contentType,
+      "Content-Disposition": `inline; filename="${meta.name}"`,
+    },
+  });
+});
+
 app.post("/onlyoffice/callback/:id", async (c) => {
   // Verify JWT sent by onlyoffice.
   const authHeader = c.req.header("Authorization");
@@ -285,7 +327,7 @@ app.post("/onlyoffice/callback/:id", async (c) => {
   const url = body?.url;
 
   // Save-ready statuses (common): 2 (mustsave), 6 (forcesave)
-  if ((status === 2 || status === 6) && typeof url === "string") {
+  if (SAVE_STATUSES.includes(status) && typeof url === "string") {
     const resp = await fetch(url);
     if (resp.ok) {
       const arr = new Uint8Array(await resp.arrayBuffer());
@@ -302,24 +344,6 @@ app.post("/onlyoffice/callback/:id", async (c) => {
   }
 
   return c.json({ error: 0 });
-});
-
-// Login endpoint for user authentication
-app.post("/api/login", async (c) => {
-  const { username, password } = await c.req.json();
-
-  // Hardcoded user credentials for demonstration
-  const validUser = "user";
-  const validPass = "password";
-
-  if (username !== validUser || password !== validPass) {
-    return c.json({ error: "Invalid credentials" }, 401);
-  }
-
-  const token = jwt.sign({ userId: 1, name: "Tester" }, JWT_SECRET, {
-    expiresIn: "1h",
-  });
-  return c.json({ token });
 });
 
 serve(
