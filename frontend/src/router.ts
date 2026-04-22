@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from "vue-router";
 import FilesPage from "./pages/FilesPage.vue";
 import EditorPage from "./pages/EditorPage.vue";
 import LoginPage from "./pages/LoginPage.vue";
+import SignPage from "./pages/SignPage.vue";
 
 export const router = createRouter({
     history: createWebHistory(),
@@ -9,6 +10,7 @@ export const router = createRouter({
         { path: "/login", component: LoginPage },
         { path: "/", component: FilesPage },
         { path: "/editor/:id", component: EditorPage },
+        { path: "/sign/:id", component: SignPage },
     ],
 });
 

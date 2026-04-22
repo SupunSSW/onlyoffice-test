@@ -4,6 +4,11 @@ import jwt from "jsonwebtoken";
 import fs from "node:fs";
 import path from "node:path";
 import { serve } from "@hono/node-server";
+import { PDFDocument } from "pdf-lib";
+import { SignPdf } from "@signpdf/signpdf";
+import { P12Signer } from "@signpdf/signer-p12";
+import { pdflibAddPlaceholder } from "@signpdf/placeholder-pdf-lib";
+import forge from "node-forge";
 
 const app = new Hono<{ Variables: { user: any } }>();
 
@@ -17,6 +22,9 @@ const BASE = path.join(process.cwd(), "files");
 const STORE_DIR = path.join(BASE, "store");
 const TEMPLATES_DIR = path.join(BASE, "templates");
 fs.mkdirSync(STORE_DIR, { recursive: true });
+
+const CERT_FILE = path.join(process.cwd(), "cert", "testcert.p12");
+const CERT_PASSWORD = "nolas";
 
 const FILE_TYPES = {
   DOCX: { extension: "docx", documentType: "word" },
@@ -181,14 +189,14 @@ app.get("/onlyoffice/config/:id", userAuth, (c) => {
     document: {
       fileType: meta.ext,
       title: meta.name,
-      url: `http://host.docker.internal:${PORT}/files/${encodeURIComponent(meta.id)}`,
+      url: `http://192.168.1.124:${PORT}/files/${encodeURIComponent(meta.id)}`,
       key: `${meta.id}-${safeTs}`,
     },
     editorConfig: {
       mode: "edit",
-      lang: "de",
+      lang: "en",
       user: { id: user.userId, name: user.name },
-      callbackUrl: `http://host.docker.internal:${PORT}/onlyoffice/callback/${meta.id}`,
+      callbackUrl: `http://192.168.1.124:${PORT}/onlyoffice/callback/${meta.id}`,
       customization: {
         forcesave: true,
       },
@@ -218,7 +226,7 @@ app.get("/onlyoffice/host", (c) => {
 <body>
   <div id="editor"></div>
 
-  <script src="http://localhost:7072/web-apps/apps/api/documents/api.js"></script>
+  <script src="http://192.168.1.92:7072/web-apps/apps/api/documents/api.js"></script>
   <script>
     const id = new URLSearchParams(location.search).get("id");
     let bearerToken = null;
@@ -344,6 +352,98 @@ app.post("/onlyoffice/callback/:id", async (c) => {
   }
 
   return c.json({ error: 0 });
+});
+
+
+app.get("/api/files/:id/download", userAuth, (c) => {
+  const id = c.req.param("id");
+  const found = findFilePath(id);
+  if (!found) return c.text("Not found", 404);
+
+  const { meta, filePath } = found;
+  const buf = fs.readFileSync(filePath);
+
+  const mimeTypes: Record<string, string> = {
+    pdf: "application/pdf",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  };
+
+  return new Response(buf, {
+    headers: {
+      "Content-Type": mimeTypes[meta.ext] || "application/octet-stream",
+      "Content-Disposition": `attachment; filename="${meta.name}"`,
+    },
+  });
+});
+
+app.post("/api/sign-document", userAuth, async (c) => {
+  const formData = await c.req.formData();
+  const pdfFile = formData.get("pdf_file") as File | null;
+  if (!pdfFile) return c.json({ error: "No PDF file provided" }, 400);
+  const originalFilename =
+    (formData.get("original_filename") as string) || pdfFile.name || "document.pdf";
+  const pdfBytes = new Uint8Array(await pdfFile.arrayBuffer());
+  try {
+    // 1. Load the PDF and add a signature placeholder
+    const pdfDoc = await PDFDocument.load(pdfBytes);
+    pdflibAddPlaceholder({
+      pdfDoc,
+      reason: "Document approved",
+      location: "Berlin",
+      name: "ResiScan Signature",
+      contactInfo: "",
+    });
+    const pdfWithPlaceholder = await pdfDoc.save();
+    // 2. Load the P12 certificate and sign
+    const certBuffer = fs.readFileSync(CERT_FILE);
+    const signer = new P12Signer(certBuffer, { passphrase: CERT_PASSWORD });
+    const signPdf = new SignPdf();
+    const signedPdfBuffer = await signPdf.sign(Buffer.from(pdfWithPlaceholder), signer);
+    // 3. Return signed PDF
+    const baseName = path.basename(originalFilename, path.extname(originalFilename));
+    const downloadName = `${baseName}_signed.pdf`;
+    return new Response(new Uint8Array(signedPdfBuffer), {
+      headers: {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `attachment; filename="${downloadName}"`,
+        "X-Download-Filename": downloadName,
+      },
+    });
+  } catch (err: any) {
+    console.error("Signing error:", err);
+    return c.json({ error: `Signing failed: ${err.message}` }, 500);
+  }
+});
+
+app.get("/api/cert-info", userAuth, (c) => {
+  try {
+    const p12Buffer = fs.readFileSync(CERT_FILE);
+    const p12Asn1 = forge.asn1.fromDer(p12Buffer.toString("binary"));
+    const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, CERT_PASSWORD);
+
+    const certBags = p12.getBags({ bagType: forge.pki.oids.certBag });
+    const certBag = certBags[forge.pki.oids.certBag]?.[0];
+    if (!certBag?.cert) return c.json({ error: "No certificate found in P12" }, 500);
+
+    const cert = certBag.cert;
+    const getAttr = (oid: string) =>
+      cert.subject.getField(oid)?.value ?? "";
+    const getIssuerAttr = (oid: string) =>
+      cert.issuer.getField(oid)?.value ?? "";
+
+    return c.json({
+      subject_cn: getAttr("CN"),
+      issuer_cn: getIssuerAttr("CN") || getIssuerAttr("O"),
+      email: getAttr("E") || getAttr("1.2.840.113549.1.9.1"),
+      valid_from: cert.validity.notBefore.toISOString(),
+      valid_until: cert.validity.notAfter.toISOString(),
+      serial_number: cert.serialNumber,
+    });
+  } catch (err: any) {
+    return c.json({ error: `Failed to read certificate: ${err.message}` }, 500);
+  }
 });
 
 serve(
